@@ -199,6 +199,7 @@ pub struct Editor {
     pub prompt: PromptState,
     pub last_search_query: String,
     pub last_search_case_sensitive: bool,
+    frame_buf: Vec<u8>,
 }
 
 impl Editor {
@@ -248,6 +249,7 @@ impl Editor {
             prompt: PromptState::None,
             last_search_query: String::new(),
             last_search_case_sensitive: false,
+            frame_buf: Vec::with_capacity(16 * 1024),
         }
     }
 
@@ -482,12 +484,38 @@ impl Editor {
     /// Returns `true` if the active cursor should be shown on screen for a viewport of `text_rows` lines.
     /// When the user has scrolled the viewport away from `self.cy` with the mouse wheel (and no
     /// bottom prompt bar is active), the hardware cursor is hidden until the cursor re-enters view.
+    #[allow(dead_code)]
     pub fn is_cursor_visible(&self, text_rows: usize) -> bool {
         if self.has_prompt_bar() {
             return true;
         }
         let rows_bound = text_rows.max(1);
         self.cy >= self.row_offset && self.cy < self.row_offset + rows_bound
+    }
+
+    /// Returns `true` if the active cursor is vertically visible within `(text_cols, text_rows)`,
+    /// accounting for wrapped visual rows when `self.soft_wrap` is enabled.
+    pub fn is_cursor_visible_in_viewport(&self, text_cols: usize, text_rows: usize) -> bool {
+        if self.has_prompt_bar() {
+            return true;
+        }
+        if self.cy < self.row_offset {
+            return false;
+        }
+        let rows_bound = text_rows.max(1);
+        if !self.soft_wrap {
+            return self.cy < self.row_offset + rows_bound;
+        }
+        let wrap_cols = text_cols.max(1);
+        let mut visual_y = 0usize;
+        for r in self.row_offset..self.cy {
+            visual_y += self.wrapped_row_height(r, wrap_cols);
+            if visual_y >= rows_bound {
+                return false;
+            }
+        }
+        let (seg_idx, _) = self.cursor_wrap_segment_and_col(wrap_cols);
+        visual_y + seg_idx < rows_bound
     }
 
     /// Translates terminal screen coordinates `(screen_col, screen_row)` into buffer coordinates
@@ -632,14 +660,19 @@ impl Editor {
     }
 
     /// Formats the status bar string padded to `cols` terminal columns.
+    #[allow(dead_code)]
     pub fn format_status_bar(&self, cols: usize) -> String {
+        let syntax = self.detected_syntax_name();
+        self.format_status_bar_with_syntax(cols, &syntax)
+    }
+
+    fn format_status_bar_with_syntax(&self, cols: usize, syntax: &str) -> String {
         if cols == 0 {
             return String::new();
         }
 
         let name = self.buffer.filename.as_deref().unwrap_or("[No Name]");
         let dirty = if self.buffer.dirty { "[+]" } else { "" };
-        let syntax = self.detected_syntax_name();
         let left = format!(" {name}{dirty} │ {syntax}");
 
         let eol = if self.buffer.crlf { "CRLF" } else { "LF" };
@@ -701,12 +734,13 @@ impl Editor {
             PromptState::None => unreachable!(),
         };
 
+        let text_budget = cols.saturating_sub(1);
         let (clean, width) = truncate_to_display_width(&raw, usize::MAX);
-        if width <= cols {
+        if width <= text_budget {
             let padding = " ".repeat(cols - width);
             format!("{clean}{padding}")
         } else {
-            let (tail, tail_w) = tail_to_display_width(&clean, cols);
+            let (tail, tail_w) = tail_to_display_width(&clean, text_budget);
             let padding = " ".repeat(cols - tail_w);
             format!("{tail}{padding}")
         }
@@ -1555,6 +1589,12 @@ impl Editor {
 
     /// Processes a mouse event (`Down`, `Drag`, `ScrollUp`, `ScrollDown`) against the editor state.
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent, cols: u16, rows: u16) {
+        if self.show_help {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.show_help = false;
+            }
+            return;
+        }
         if !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
             self.show_welcome = false;
         }
@@ -2382,22 +2422,22 @@ impl Editor {
         }
     }
 
-    /// Queues configured background and foreground theme colors onto `stdout`.
-    fn apply_editor_theme(&self, stdout: &mut std::io::Stdout) -> Result<()> {
+    /// Queues configured background and foreground theme colors onto `out`.
+    fn apply_editor_theme<W: Write>(&self, out: &mut W) -> Result<()> {
         if let Some((r, g, b)) = self.config.theme.background {
-            queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
         } else {
-            queue!(stdout, SetBackgroundColor(Color::Reset))?;
+            queue!(out, SetBackgroundColor(Color::Reset))?;
         }
         if let Some((r, g, b)) = self.config.theme.foreground {
-            queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetForegroundColor(Color::Rgb { r, g, b }))?;
         } else {
-            queue!(stdout, SetForegroundColor(Color::Reset))?;
+            queue!(out, SetForegroundColor(Color::Reset))?;
         }
         Ok(())
     }
 
-    /// Flushes all visual updates to the terminal in a single synchronized batch.
+    /// Flushes all visual updates to the terminal in a single buffered, synchronized write.
     fn refresh_screen(&mut self) -> Result<()> {
         let (cols, rows) = Terminal::size()?;
         let (text_cols, text_rows) = self.text_viewport(cols, rows);
@@ -2405,61 +2445,78 @@ impl Editor {
             self.scroll(text_cols, text_rows);
         }
 
-        let mut stdout = stdout();
+        let syntax_name = self.detected_syntax_name();
+        let osc52 = self.clipboard.take_osc52_sequence();
+        let mut buf = std::mem::take(&mut self.frame_buf);
+        buf.clear();
 
-        queue!(
-            stdout,
-            BeginSynchronizedUpdate,
-            cursor::Hide,
-            cursor::MoveTo(0, 0)
-        )?;
+        let render_result = (|| -> Result<()> {
+            queue!(
+                buf,
+                BeginSynchronizedUpdate,
+                cursor::Hide,
+                cursor::MoveTo(0, 0)
+            )?;
 
-        if let Some(osc52) = self.clipboard.take_osc52_sequence() {
-            queue!(stdout, Print(osc52))?;
+            if let Some(osc52) = osc52 {
+                queue!(buf, Print(osc52))?;
+            }
+
+            if self.config.show_tab_line {
+                self.draw_tab_line(&mut buf, cols)?;
+            }
+            self.draw_rows(&mut buf, cols, rows, &syntax_name)?;
+            let show_prompt_row = rows >= 2;
+            let status_row = if show_prompt_row {
+                rows.saturating_sub(2)
+            } else {
+                rows.saturating_sub(1)
+            };
+            queue!(buf, cursor::MoveTo(0, status_row))?;
+            self.draw_status_bar(&mut buf, cols, &syntax_name, false)?;
+            if show_prompt_row {
+                queue!(buf, cursor::MoveTo(0, rows.saturating_sub(1)))?;
+                self.draw_prompt_bar(&mut buf, cols)?;
+            }
+
+            if self.show_help {
+                let box_lines = self.format_help_box();
+                self.draw_overlay_box(&mut buf, cols, rows, &box_lines)?;
+            } else if self.show_welcome {
+                let box_lines = self.format_welcome_box();
+                self.draw_overlay_box(&mut buf, cols, rows, &box_lines)?;
+            }
+
+            let cursor_h_visible = self.has_prompt_bar() || self.soft_wrap || {
+                let rx = self.visual_cx();
+                let cols_bound = text_cols.max(1);
+                rx >= self.col_offset && rx < self.col_offset + cols_bound
+            };
+            if !self.show_help
+                && self.is_cursor_visible_in_viewport(text_cols, text_rows)
+                && cursor_h_visible
+            {
+                let (screen_cx, screen_cy) = self.active_cursor_screen_position(cols, rows);
+                queue!(buf, cursor::MoveTo(screen_cx, screen_cy), cursor::Show)?;
+            }
+
+            queue!(buf, EndSynchronizedUpdate)?;
+            Ok(())
+        })();
+
+        if render_result.is_ok() {
+            let stdout = stdout();
+            let mut handle = stdout.lock();
+            handle.write_all(&buf)?;
+            handle.flush()?;
         }
 
-        if self.config.show_tab_line {
-            self.draw_tab_line(&mut stdout, cols)?;
-        }
-        self.draw_rows(&mut stdout, cols, rows)?;
-        let show_prompt_row = rows >= 2;
-        let status_row = if show_prompt_row {
-            rows.saturating_sub(2)
-        } else {
-            rows.saturating_sub(1)
-        };
-        queue!(stdout, cursor::MoveTo(0, status_row))?;
-        self.draw_status_bar(&mut stdout, cols, false)?;
-        if show_prompt_row {
-            queue!(stdout, cursor::MoveTo(0, rows.saturating_sub(1)))?;
-            self.draw_prompt_bar(&mut stdout, cols)?;
-        }
-
-        if self.show_help {
-            let box_lines = self.format_help_box();
-            self.draw_overlay_box(&mut stdout, cols, rows, &box_lines)?;
-        } else if self.show_welcome {
-            let box_lines = self.format_welcome_box();
-            self.draw_overlay_box(&mut stdout, cols, rows, &box_lines)?;
-        }
-
-        let cursor_h_visible = self.has_prompt_bar() || self.soft_wrap || {
-            let rx = self.visual_cx();
-            let cols_bound = text_cols.max(1);
-            rx >= self.col_offset && rx < self.col_offset + cols_bound
-        };
-        if !self.show_help && self.is_cursor_visible(text_rows) && cursor_h_visible {
-            let (screen_cx, screen_cy) = self.active_cursor_screen_position(cols, rows);
-            queue!(stdout, cursor::MoveTo(screen_cx, screen_cy), cursor::Show)?;
-        }
-
-        queue!(stdout, EndSynchronizedUpdate)?;
-        stdout.flush()?;
-        Ok(())
+        self.frame_buf = buf;
+        render_result
     }
 
     /// Draws the top 1-row tab line.
-    fn draw_tab_line(&self, stdout: &mut std::io::Stdout, cols: u16) -> Result<()> {
+    fn draw_tab_line<W: Write>(&self, out: &mut W, cols: u16) -> Result<()> {
         let cols_usize = cols as usize;
         if cols_usize == 0 {
             return Ok(());
@@ -2469,16 +2526,16 @@ impl Editor {
         let active_tab = format!(" {name}{dirty} ");
         let (clean_tab, tab_w) = truncate_to_display_width(&active_tab, cols_usize);
 
-        self.apply_editor_theme(stdout)?;
+        self.apply_editor_theme(out)?;
         if let Some((r, g, b)) = self.config.theme.tab_bg.or(self.config.theme.status_bg) {
-            queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
         }
         if let Some((r, g, b)) = self.config.theme.tab_fg.or(self.config.theme.foreground) {
-            queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetForegroundColor(Color::Rgb { r, g, b }))?;
         }
 
         queue!(
-            stdout,
+            out,
             SetAttribute(Attribute::Bold),
             Print(clean_tab),
             SetAttribute(Attribute::NormalIntensity)
@@ -2489,25 +2546,25 @@ impl Editor {
             let sep_w = str_display_width(sep);
             if tab_w + sep_w <= cols_usize {
                 if let Some((r, g, b)) = self.config.theme.gutter_fg {
-                    queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+                    queue!(out, SetForegroundColor(Color::Rgb { r, g, b }))?;
                 }
-                queue!(stdout, Print(sep))?;
+                queue!(out, Print(sep))?;
                 let pad = " ".repeat(cols_usize - tab_w - sep_w);
-                queue!(stdout, Print(pad))?;
+                queue!(out, Print(pad))?;
             } else {
                 let pad = " ".repeat(cols_usize - tab_w);
-                queue!(stdout, Print(pad))?;
+                queue!(out, Print(pad))?;
             }
         }
 
-        queue!(stdout, ResetColor)?;
+        queue!(out, ResetColor)?;
         Ok(())
     }
 
     /// Draws a centered modal box (welcome popup or help overlay) over the text viewport.
-    fn draw_overlay_box(
+    fn draw_overlay_box<W: Write>(
         &self,
-        stdout: &mut std::io::Stdout,
+        out: &mut W,
         cols: u16,
         rows: u16,
         box_lines: &[String],
@@ -2542,19 +2599,19 @@ impl Editor {
         let border_fg = self.config.theme.gutter_fg.unwrap_or(default_border_fg);
 
         if let Some((r, g, b)) = self.config.theme.status_bg.or(self.config.theme.background) {
-            queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
         } else {
-            queue!(stdout, SetBackgroundColor(Color::Reset))?;
+            queue!(out, SetBackgroundColor(Color::Reset))?;
         }
 
         for (idx, line) in box_lines.iter().enumerate() {
             let row_y = (start_row + idx).min(u16::MAX as usize) as u16;
             let col_x = start_col.min(u16::MAX as usize) as u16;
-            queue!(stdout, cursor::MoveTo(col_x, row_y))?;
+            queue!(out, cursor::MoveTo(col_x, row_y))?;
 
             if idx == 0 || idx + 1 == box_h {
                 queue!(
-                    stdout,
+                    out,
                     SetForegroundColor(Color::Rgb {
                         r: border_fg.0,
                         g: border_fg.1,
@@ -2571,7 +2628,7 @@ impl Editor {
                 let inner: String = rev.collect();
 
                 queue!(
-                    stdout,
+                    out,
                     SetForegroundColor(Color::Rgb {
                         r: border_fg.0,
                         g: border_fg.1,
@@ -2594,13 +2651,13 @@ impl Editor {
             }
         }
 
-        queue!(stdout, ResetColor)?;
+        queue!(out, ResetColor)?;
         Ok(())
     }
 
-    fn draw_row_content(
+    fn draw_row_content<W: Write>(
         &self,
-        stdout: &mut std::io::Stdout,
+        out: &mut W,
         file_row: usize,
         buffer_row: &crate::buffer::Row,
         col_offset: usize,
@@ -2642,66 +2699,71 @@ impl Editor {
         for span in spans {
             if span.style.reverse != prev_style.reverse {
                 if span.style.reverse {
-                    queue!(stdout, SetAttribute(Attribute::Reverse))?;
+                    queue!(out, SetAttribute(Attribute::Reverse))?;
                 } else {
-                    queue!(stdout, SetAttribute(Attribute::NoReverse))?;
+                    queue!(out, SetAttribute(Attribute::NoReverse))?;
                 }
             }
             if span.style.bg != prev_style.bg {
                 if let Some((r, g, b)) = span.style.bg {
-                    queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+                    queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
                 } else {
-                    queue!(stdout, SetBackgroundColor(Color::Reset))?;
+                    queue!(out, SetBackgroundColor(Color::Reset))?;
                 }
             }
             if span.style.fg != prev_style.fg {
                 if let Some((r, g, b)) = span.style.fg {
-                    queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+                    queue!(out, SetForegroundColor(Color::Rgb { r, g, b }))?;
                 } else {
-                    queue!(stdout, SetForegroundColor(Color::Reset))?;
+                    queue!(out, SetForegroundColor(Color::Reset))?;
                 }
             }
             printed_cols += str_display_width(&span.text);
-            queue!(stdout, Print(&span.text))?;
+            queue!(out, Print(&span.text))?;
             prev_style = span.style;
         }
 
         if prev_style.reverse {
-            queue!(stdout, SetAttribute(Attribute::NoReverse))?;
+            queue!(out, SetAttribute(Attribute::NoReverse))?;
         }
-        self.apply_editor_theme(stdout)?;
+        self.apply_editor_theme(out)?;
         Ok(printed_cols)
     }
 
-    fn draw_gutter_cell(&self, stdout: &mut std::io::Stdout, gutter: &str) -> Result<()> {
+    fn draw_gutter_cell<W: Write>(&self, out: &mut W, gutter: &str) -> Result<()> {
         if let Some((r, g, b)) = self.config.theme.gutter_bg.or(self.config.theme.background) {
-            queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+            queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
         } else {
-            queue!(stdout, SetBackgroundColor(Color::Reset))?;
+            queue!(out, SetBackgroundColor(Color::Reset))?;
         }
         if let Some((r, g, b)) = self.config.theme.gutter_fg {
             queue!(
-                stdout,
+                out,
                 SetForegroundColor(Color::Rgb { r, g, b }),
                 Print(gutter)
             )?;
         } else {
             queue!(
-                stdout,
+                out,
                 SetAttribute(Attribute::Dim),
                 Print(gutter),
                 SetAttribute(Attribute::NormalIntensity)
             )?;
         }
-        self.apply_editor_theme(stdout)?;
+        self.apply_editor_theme(out)?;
         Ok(())
     }
 
     /// Handles drawing the line-number gutter and text buffer rows.
-    fn draw_rows(&self, stdout: &mut std::io::Stdout, cols: u16, rows: u16) -> Result<()> {
+    fn draw_rows<W: Write>(
+        &self,
+        out: &mut W,
+        cols: u16,
+        rows: u16,
+        syntax_name: &str,
+    ) -> Result<()> {
         let (text_cols, text_rows) = self.text_viewport(cols, rows);
         let gutter_w = self.gutter_width();
-        let syntax_name = self.detected_syntax_name();
         let top_row = self.first_text_screen_row() as usize;
 
         if self.soft_wrap {
@@ -2716,131 +2778,132 @@ impl Editor {
                             break;
                         }
                         let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
-                        queue!(stdout, cursor::MoveTo(0, term_row))?;
-                        self.apply_editor_theme(stdout)?;
+                        queue!(out, cursor::MoveTo(0, term_row))?;
+                        self.apply_editor_theme(out)?;
                         let gutter = if seg == 0 {
                             self.format_gutter_line(file_row)
                         } else {
                             self.format_continuation_gutter()
                         };
-                        self.draw_gutter_cell(stdout, &gutter)?;
+                        self.draw_gutter_cell(out, &gutter)?;
                         let seg_width = seg_end.saturating_sub(seg_start);
                         let printed_cols = self.draw_row_content(
-                            stdout,
+                            out,
                             file_row,
                             buffer_row,
                             seg_start,
                             seg_width,
-                            &syntax_name,
+                            syntax_name,
                         )?;
                         if printed_cols < text_cols {
-                            queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                            queue!(out, Clear(ClearType::UntilNewLine))?;
                         }
                         screen_y += 1;
                     }
                     file_row += 1;
                 } else if self.buffer.is_empty() && file_row == 0 && screen_y == 0 {
                     let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
-                    queue!(stdout, cursor::MoveTo(0, term_row))?;
-                    self.apply_editor_theme(stdout)?;
+                    queue!(out, cursor::MoveTo(0, term_row))?;
+                    self.apply_editor_theme(out)?;
                     let gutter = self.format_gutter_line(0);
-                    self.draw_gutter_cell(stdout, &gutter)?;
+                    self.draw_gutter_cell(out, &gutter)?;
                     if text_cols > 0 {
-                        queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                        queue!(out, Clear(ClearType::UntilNewLine))?;
                     }
                     screen_y += 1;
                     file_row += 1;
                 } else {
                     let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
-                    queue!(stdout, cursor::MoveTo(0, term_row))?;
-                    self.apply_editor_theme(stdout)?;
+                    queue!(out, cursor::MoveTo(0, term_row))?;
+                    self.apply_editor_theme(out)?;
                     let blank_gutter = " ".repeat(gutter_w);
-                    self.draw_gutter_cell(stdout, &blank_gutter)?;
+                    self.draw_gutter_cell(out, &blank_gutter)?;
                     if text_cols > 0 {
-                        queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                        queue!(out, Clear(ClearType::UntilNewLine))?;
                     }
                     screen_y += 1;
                 }
             }
-            queue!(stdout, ResetColor)?;
+            queue!(out, ResetColor)?;
             return Ok(());
         }
 
         for row in 0..text_rows {
             let file_row = self.row_offset + row;
             let term_row = (top_row + row).min(u16::MAX as usize) as u16;
-            queue!(stdout, cursor::MoveTo(0, term_row))?;
-            self.apply_editor_theme(stdout)?;
+            queue!(out, cursor::MoveTo(0, term_row))?;
+            self.apply_editor_theme(out)?;
 
             let mut printed_cols = 0usize;
             if let Some(buffer_row) = self.buffer.get_row(file_row) {
                 let gutter = self.format_gutter_line(file_row);
-                self.draw_gutter_cell(stdout, &gutter)?;
+                self.draw_gutter_cell(out, &gutter)?;
                 printed_cols = self.draw_row_content(
-                    stdout,
+                    out,
                     file_row,
                     buffer_row,
                     self.col_offset,
                     text_cols,
-                    &syntax_name,
+                    syntax_name,
                 )?;
             } else if self.buffer.is_empty() && file_row == 0 {
                 let gutter = self.format_gutter_line(0);
-                self.draw_gutter_cell(stdout, &gutter)?;
+                self.draw_gutter_cell(out, &gutter)?;
             } else {
                 let blank_gutter = " ".repeat(gutter_w);
-                self.draw_gutter_cell(stdout, &blank_gutter)?;
+                self.draw_gutter_cell(out, &blank_gutter)?;
             }
 
             if printed_cols < text_cols {
-                queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                queue!(out, Clear(ClearType::UntilNewLine))?;
             }
         }
-        queue!(stdout, ResetColor)?;
+        queue!(out, ResetColor)?;
         Ok(())
     }
 
     /// Draws the inverted or custom-themed status bar.
-    fn draw_status_bar(
+    fn draw_status_bar<W: Write>(
         &self,
-        stdout: &mut std::io::Stdout,
+        out: &mut W,
         cols: u16,
+        syntax_name: &str,
         newline_after: bool,
     ) -> Result<()> {
-        let status = self.format_status_bar(cols as usize);
+        let status = self.format_status_bar_with_syntax(cols as usize, syntax_name);
         let has_custom_status_theme =
             self.config.theme.status_bg.is_some() || self.config.theme.status_fg.is_some();
 
-        self.apply_editor_theme(stdout)?;
+        self.apply_editor_theme(out)?;
         if has_custom_status_theme {
             if let Some((r, g, b)) = self.config.theme.status_bg {
-                queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+                queue!(out, SetBackgroundColor(Color::Rgb { r, g, b }))?;
             }
             if let Some((r, g, b)) = self.config.theme.status_fg {
-                queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+                queue!(out, SetForegroundColor(Color::Rgb { r, g, b }))?;
             }
         } else {
-            queue!(stdout, SetAttribute(Attribute::Reverse))?;
+            queue!(out, SetAttribute(Attribute::Reverse))?;
         }
 
         queue!(
-            stdout,
+            out,
             Print(status),
             ResetColor,
             SetAttribute(Attribute::Reset)
         )?;
         if newline_after {
-            queue!(stdout, Print("\r\n"))?;
+            queue!(out, Print("\r\n"))?;
         }
         Ok(())
     }
 
     /// Draws the dedicated interactive prompt bar on the bottom terminal row below the status bar.
-    fn draw_prompt_bar(&self, stdout: &mut std::io::Stdout, cols: u16) -> Result<()> {
+    fn draw_prompt_bar<W: Write>(&self, out: &mut W, cols: u16) -> Result<()> {
         let prompt = self.format_prompt_bar(cols as usize);
-        self.apply_editor_theme(stdout)?;
+        self.apply_editor_theme(out)?;
         queue!(
-            stdout,
+            out,
             Print(prompt),
             ResetColor,
             SetAttribute(Attribute::Reset)
@@ -3271,10 +3334,12 @@ mod tests {
         assert!(status.starts_with(" notes.rs │ Rust"));
         assert!(status.ends_with("LF │ Ln 1, Col 1 │ 1 lines "));
 
-        // Dedicated prompt bar below the status bar shows the search query tail on narrow terminals
+        // Dedicated prompt bar below the status bar shows the search query tail with a 1-col cursor margin
         let prompt = editor.format_prompt_bar(30);
         assert_eq!(prompt.chars().count(), 30);
-        assert!(prompt.ends_with("very_long_search_query_tail"));
+        assert!(prompt.ends_with(' '));
+        assert!(prompt.trim_end().ends_with("very_long_search_query_tail"));
+        assert_eq!(editor.active_cursor_screen_position(30, 24), (29, 23));
 
         // Pressing Ctrl+Q while in search mode exits search mode first; pressing Ctrl+Q again quits
         editor.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL), 21);
@@ -3856,5 +3921,59 @@ mod tests {
             22,
         );
         assert_eq!(contrast_editor.buffer.contents(), "€");
+    }
+
+    #[test]
+    fn help_overlay_dismisses_on_mouse_click_and_blocks_background_scroll() {
+        let mut editor = Editor::new(Buffer::from_lines(&[
+            "line 0", "line 1", "line 2", "line 3", "line 4", "line 5",
+        ]));
+        editor.show_help = true;
+
+        // Scrolling while help overlay is open does not scroll the underlying buffer
+        editor.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            24,
+        );
+        assert!(editor.show_help);
+        assert_eq!(editor.row_offset, 0);
+
+        // Clicking dismisses help overlay without moving the cursor underneath
+        editor.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            24,
+        );
+        assert!(!editor.show_help);
+        assert_eq!((editor.cx, editor.cy), (0, 0));
+    }
+
+    #[test]
+    fn soft_wrap_cursor_visibility_accounts_for_wrapped_visual_rows() {
+        let mut editor = Editor::new(Buffer::from_lines(&[
+            "word1 word2 word3 word4 word5 word6 word7 word8",
+            "second line",
+            "third line",
+        ]));
+        editor.soft_wrap = true;
+        editor.cy = 2;
+        editor.cx = 0;
+        editor.row_offset = 0;
+
+        // Line 0 wraps across 4 visual rows at width 12, pushing row 2 past a 3-row viewport
+        assert!(!editor.is_cursor_visible_in_viewport(12, 3));
+        // With a taller viewport, row 2 is visible
+        assert!(editor.is_cursor_visible_in_viewport(12, 8));
     }
 }

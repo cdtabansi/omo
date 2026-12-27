@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
@@ -770,6 +773,10 @@ pub struct RowRenderContext<'a> {
     pub selection_fg: Option<(u8, u8, u8)>,
 }
 
+const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 4096;
+
+type LineColorCache = HashMap<String, Arc<Vec<Option<(u8, u8, u8)>>>>;
+
 /// Syntax highlighting engine and display-width-aware visual span compositor.
 pub struct Highlighter {
     syntax_set: SyntaxSet,
@@ -777,6 +784,8 @@ pub struct Highlighter {
     active_theme: Option<String>,
     is_light: bool,
     is_contrast: bool,
+    cached_syntax: RefCell<String>,
+    line_cache: RefCell<LineColorCache>,
 }
 
 impl Default for Highlighter {
@@ -851,6 +860,8 @@ impl Highlighter {
             active_theme,
             is_light,
             is_contrast,
+            cached_syntax: RefCell::new(String::new()),
+            line_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1163,8 +1174,7 @@ impl Highlighter {
         colors
     }
 
-    /// Computes per-logical-character RGB foreground colors for `line` under `syntax_name`.
-    pub fn highlight_line_tokens(
+    fn highlight_line_tokens_uncached(
         &self,
         syntax_name: &str,
         line: &str,
@@ -1194,6 +1204,47 @@ impl Highlighter {
         out
     }
 
+    fn highlight_line_tokens_cached(
+        &self,
+        syntax_name: &str,
+        line: &str,
+    ) -> Arc<Vec<Option<(u8, u8, u8)>>> {
+        if !self.is_enabled() || line.is_empty() || syntax_name == "Plain Text" {
+            return Arc::new(vec![None; line.chars().count()]);
+        }
+
+        {
+            let mut active_syntax = self.cached_syntax.borrow_mut();
+            if active_syntax.as_str() != syntax_name {
+                self.line_cache.borrow_mut().clear();
+                active_syntax.clear();
+                active_syntax.push_str(syntax_name);
+            }
+        }
+
+        if let Some(cached) = self.line_cache.borrow().get(line) {
+            return Arc::clone(cached);
+        }
+
+        let computed = Arc::new(self.highlight_line_tokens_uncached(syntax_name, line));
+        let mut cache = self.line_cache.borrow_mut();
+        if cache.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(line.to_string(), Arc::clone(&computed));
+        computed
+    }
+
+    /// Computes per-logical-character RGB foreground colors for `line` under `syntax_name`.
+    #[allow(dead_code)]
+    pub fn highlight_line_tokens(
+        &self,
+        syntax_name: &str,
+        line: &str,
+    ) -> Vec<Option<(u8, u8, u8)>> {
+        (*self.highlight_line_tokens_cached(syntax_name, line)).clone()
+    }
+
     /// Composites syntax token colors, search match highlights, and active selection ranges
     /// into display-width-clipped [`StyledSpan`]s for `[col_offset..col_offset + max_cols]`.
     pub fn compose_row_spans(&self, ctx: &RowRenderContext<'_>) -> Vec<StyledSpan> {
@@ -1204,9 +1255,9 @@ impl Highlighter {
         let raw_text = ctx.row.text();
         let token_fgs =
             if self.is_enabled() && ctx.syntax_enabled && ctx.syntax_name != "Plain Text" {
-                self.highlight_line_tokens(ctx.syntax_name, &raw_text)
+                Some(self.highlight_line_tokens_cached(ctx.syntax_name, &raw_text))
             } else {
-                vec![None; ctx.row.len]
+                None
             };
 
         let mut in_search_match = vec![false; ctx.row.len];
@@ -1249,7 +1300,9 @@ impl Highlighter {
                 .selection
                 .is_some_and(|sel| sel.contains(ctx.file_row, cx));
             let is_search = in_search_match.get(cx).copied().unwrap_or(false);
-            let token_fg = token_fgs.get(cx).copied().flatten();
+            let token_fg = token_fgs
+                .as_ref()
+                .and_then(|fgs| fgs.get(cx).copied().flatten());
 
             let style = if is_selected {
                 if let Some(sel_bg) = ctx.selection_bg {
@@ -1430,5 +1483,10 @@ mod tests {
         let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "    fn 🦀()");
         assert!(spans.iter().any(|s| s.style.bg == Some((33, 66, 131))));
+
+        // Repeated calls hit the per-line cache and return identical token colors
+        let cached_first = hl.highlight_line_tokens_cached("Rust", "let answer = 42;");
+        let cached_second = hl.highlight_line_tokens_cached("Rust", "let answer = 42;");
+        assert!(Arc::ptr_eq(&cached_first, &cached_second));
     }
 }

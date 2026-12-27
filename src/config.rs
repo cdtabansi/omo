@@ -747,6 +747,70 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("config.toml"))
     }
 
+    fn matched_filetype(&self, filename: Option<&str>) -> Option<&FileTypeConfig> {
+        let name = filename?;
+        let path = Path::new(name);
+        let full_lower = name.replace('\\', "/").to_ascii_lowercase();
+        let base_lower = path
+            .file_name()
+            .and_then(|b| b.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let ext_key = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(normalize_filetype_key);
+
+        // 1. Exact basename match (checked before globs and extensions so dotted filenames like
+        // `tmux.conf` or `Cargo.lock` are never shadowed by `.conf` or `.lock` extension rules)
+        let exact_match = base_lower.as_deref().and_then(|base| {
+            self.filetypes.get(base).or_else(|| {
+                let stripped = base.trim_start_matches('.');
+                if !stripped.is_empty() && !stripped.contains('.') {
+                    self.filetypes.get(stripped)
+                } else {
+                    None
+                }
+            })
+        });
+
+        // 2. Glob pattern match (keys containing `*` or `?`, ordered most-specific first)
+        let glob_match = if exact_match.is_none() {
+            let mut glob_entries: Vec<(&String, &FileTypeConfig)> = self
+                .filetypes
+                .iter()
+                .filter(|(k, _)| k.contains('*') || k.contains('?'))
+                .collect();
+            glob_entries.sort_by(|(a, _), (b, _)| {
+                let a_lit = a.chars().filter(|&c| c != '*' && c != '?').count();
+                let b_lit = b.chars().filter(|&c| c != '*' && c != '?').count();
+                b_lit
+                    .cmp(&a_lit)
+                    .then_with(|| b.len().cmp(&a.len()))
+                    .then_with(|| a.cmp(b))
+            });
+            glob_entries
+                .into_iter()
+                .find(|(pattern, _)| {
+                    base_lower
+                        .as_deref()
+                        .is_some_and(|base| matches_glob(pattern, base))
+                        || matches_glob(pattern, &full_lower)
+                })
+                .map(|(_, cfg)| cfg)
+        } else {
+            None
+        };
+
+        // 3. Extension match
+        let ext_match = if exact_match.is_none() && glob_match.is_none() {
+            ext_key.as_deref().and_then(|k| self.filetypes.get(k))
+        } else {
+            None
+        };
+
+        exact_match.or(glob_match).or(ext_match)
+    }
+
     /// Resolves `(tab_width, expand_tabs, auto_pairs)` for the given `filename` using strict
     /// precedence:
     /// 1. Exact basename match (e.g., `tmux.conf`, `Cargo.lock`, `Makefile`)
@@ -754,72 +818,11 @@ impl Config {
     /// 3. File extension match (e.g., `rs`, `toml`, `py`)
     /// 4. Global fallback (`tab_width`, `expand_tabs`, `auto_pairs`)
     pub fn resolve_filetype_config(&self, filename: Option<&str>) -> (usize, bool, bool) {
-        if let Some(name) = filename {
-            let path = Path::new(name);
-            let full_lower = name.replace('\\', "/").to_ascii_lowercase();
-            let base_lower = path
-                .file_name()
-                .and_then(|b| b.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            let ext_key = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(normalize_filetype_key);
-
-            // 1. Exact basename match (checked before globs and extensions so dotted filenames like
-            // `tmux.conf` or `Cargo.lock` are never shadowed by `.conf` or `.lock` extension rules)
-            let exact_match = base_lower.as_deref().and_then(|base| {
-                self.filetypes.get(base).or_else(|| {
-                    let stripped = base.trim_start_matches('.');
-                    if !stripped.is_empty() && !stripped.contains('.') {
-                        self.filetypes.get(stripped)
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            // 2. Glob pattern match (keys containing `*` or `?`, ordered most-specific first)
-            let glob_match = if exact_match.is_none() {
-                let mut glob_entries: Vec<(&String, &FileTypeConfig)> = self
-                    .filetypes
-                    .iter()
-                    .filter(|(k, _)| k.contains('*') || k.contains('?'))
-                    .collect();
-                glob_entries.sort_by(|(a, _), (b, _)| {
-                    let a_lit = a.chars().filter(|&c| c != '*' && c != '?').count();
-                    let b_lit = b.chars().filter(|&c| c != '*' && c != '?').count();
-                    b_lit
-                        .cmp(&a_lit)
-                        .then_with(|| b.len().cmp(&a.len()))
-                        .then_with(|| a.cmp(b))
-                });
-                glob_entries
-                    .into_iter()
-                    .find(|(pattern, _)| {
-                        base_lower
-                            .as_deref()
-                            .is_some_and(|base| matches_glob(pattern, base))
-                            || matches_glob(pattern, &full_lower)
-                    })
-                    .map(|(_, cfg)| cfg)
-            } else {
-                None
-            };
-
-            // 3. Extension match
-            let ext_match = if exact_match.is_none() && glob_match.is_none() {
-                ext_key.as_deref().and_then(|k| self.filetypes.get(k))
-            } else {
-                None
-            };
-
-            if let Some(ft) = exact_match.or(glob_match).or(ext_match) {
-                let tw = ft.tab_width.unwrap_or(self.tab_width).max(1);
-                let expand = ft.expand_tabs.unwrap_or(self.expand_tabs);
-                let pairs = ft.auto_pairs.unwrap_or(self.auto_pairs);
-                return (tw, expand, pairs);
-            }
+        if let Some(ft) = self.matched_filetype(filename) {
+            let tw = ft.tab_width.unwrap_or(self.tab_width).max(1);
+            let expand = ft.expand_tabs.unwrap_or(self.expand_tabs);
+            let pairs = ft.auto_pairs.unwrap_or(self.auto_pairs);
+            return (tw, expand, pairs);
         }
         (self.tab_width.max(1), self.expand_tabs, self.auto_pairs)
     }
@@ -837,30 +840,9 @@ impl Config {
 
     /// Resolves whether `soft_wrap` is enabled for the given `filename`.
     pub fn resolve_soft_wrap(&self, filename: Option<&str>) -> bool {
-        if let Some(name) = filename {
-            let path = Path::new(name);
-            let base_lower = path
-                .file_name()
-                .and_then(|b| b.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            let ext_key = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(normalize_filetype_key);
-            if let Some(base) = base_lower.as_deref()
-                && let Some(ft) = self.filetypes.get(base)
-                && let Some(sw) = ft.soft_wrap
-            {
-                return sw;
-            }
-            if let Some(ext) = ext_key.as_deref()
-                && let Some(ft) = self.filetypes.get(ext)
-                && let Some(sw) = ft.soft_wrap
-            {
-                return sw;
-            }
-        }
-        self.soft_wrap
+        self.matched_filetype(filename)
+            .and_then(|ft| ft.soft_wrap)
+            .unwrap_or(self.soft_wrap)
     }
 
     /// Resolves candidate configuration file paths across Unix and Windows environments
@@ -1199,7 +1181,8 @@ pub fn format_key_event(key: KeyEvent) -> Option<String> {
     let has_ctrl_or_alt = key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    let is_standalone_bindable = matches!(key.code, KeyCode::F(_) | KeyCode::Esc);
+    let is_standalone_bindable =
+        matches!(key.code, KeyCode::F(_) | KeyCode::Esc | KeyCode::BackTab);
     let is_shifted_non_char =
         key.modifiers.contains(KeyModifiers::SHIFT) && !matches!(key.code, KeyCode::Char(_));
 
@@ -1587,5 +1570,31 @@ auto_pairs = true
             parsed.actions_for_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
             Some(&[Action::Save, Action::Quit][..])
         );
+    }
+
+    #[test]
+    fn backtab_without_shift_modifier_and_glob_soft_wrap_resolve_correctly() {
+        let cfg = Config::from_toml_str(
+            r#"
+soft_wrap = false
+
+[filetypes]
+"*.txt" = { soft_wrap = true }
+".env*" = { soft_wrap = true }
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            format_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
+            Some("shift+tab".to_string())
+        );
+        assert_eq!(
+            cfg.action_for_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
+            Some(Action::Unindent)
+        );
+        assert!(cfg.resolve_soft_wrap(Some("notes/todo.txt")));
+        assert!(cfg.resolve_soft_wrap(Some(".env.local")));
+        assert!(!cfg.resolve_soft_wrap(Some("src/main.rs")));
     }
 }
