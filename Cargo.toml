@@ -1,6 +1,6 @@
 [package]
 name = "omo"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "A lightweight, one-mode-only terminal text editor."
 readme = "README.md"
@@ -10,9 +10,9 @@ keywords = ["editor", "text-editor", "terminal", "tui", "cli"]
 categories = ["text-editors", "command-line-utilities"]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arboard = "3.7.0"
 crossterm = "0.29.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
-toml = "1.2.0"
+toml = "1.2.3"

@@ -697,9 +697,34 @@ pub fn detect_file_read_only(filename: &str) -> bool {
     if meta.permissions().readonly() {
         return true;
     }
-    match fs::OpenOptions::new().write(true).open(filename) {
-        Ok(_) => false,
-        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const W_OK: i32 = 2;
+        unsafe extern "C" {
+            fn access(pathname: *const std::ffi::c_char, mode: i32) -> i32;
+        }
+        if let Ok(c_path) = CString::new(std::path::Path::new(filename).as_os_str().as_bytes()) {
+            // SAFETY: `c_path` is a valid NUL-terminated path string and `W_OK` is the standard
+            // POSIX write-access check that avoids opening the file for write (no `IN_CLOSE_WRITE`).
+            let rc = unsafe { access(c_path.as_ptr(), W_OK) };
+            if rc == 0 {
+                return false;
+            }
+            return matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            );
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::OpenOptions::new().write(true).open(filename) {
+            Ok(_) => false,
+            Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
 }
 
@@ -1571,8 +1596,8 @@ impl Buffer {
                 .skip(s_col)
                 .collect::<String>(),
         );
-        for r in (s_row + 1)..e_row {
-            parts.push(self.rows[r].text());
+        for row in &self.rows[(s_row + 1)..e_row] {
+            parts.push(row.text());
         }
         parts.push(
             self.rows[e_row]
@@ -1727,11 +1752,12 @@ impl Buffer {
 
         self.record_snapshot(cursor_cx, cursor_cy);
         let mut new_cursor_cx = cursor_cx;
-        for r in start_row..=last_row {
-            if start_row != last_row && self.rows[r].len == 0 {
+        for (offset, row) in self.rows[start_row..=last_row].iter_mut().enumerate() {
+            let r = start_row + offset;
+            if start_row != last_row && row.len == 0 {
                 continue;
             }
-            let row_mut = Arc::make_mut(&mut self.rows[r]);
+            let row_mut = Arc::make_mut(row);
             for (idx, &ch) in prefix_chars.iter().enumerate() {
                 row_mut.insert_char(idx, ch);
             }
@@ -1760,10 +1786,11 @@ impl Buffer {
 
         let mut removals = Vec::with_capacity(last_row - start_row + 1);
         let mut any_removed = false;
-        for r in start_row..=last_row {
-            let count = match self.rows[r].buffer.chars().next() {
+        for (offset, row) in self.rows[start_row..=last_row].iter().enumerate() {
+            let r = start_row + offset;
+            let count = match row.buffer.chars().next() {
                 Some('\t') => 1,
-                Some(' ') => self.rows[r]
+                Some(' ') => row
                     .buffer
                     .chars()
                     .take(max_spaces)
