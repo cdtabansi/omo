@@ -199,6 +199,8 @@ pub struct Editor {
     pub prompt: PromptState,
     pub last_search_query: String,
     pub last_search_case_sensitive: bool,
+    pub last_text_cols: usize,
+    desired_wrap_anchor: Option<(usize, usize, usize)>,
     frame_buf: Vec<u8>,
 }
 
@@ -249,6 +251,8 @@ impl Editor {
             prompt: PromptState::None,
             last_search_query: String::new(),
             last_search_case_sensitive: false,
+            last_text_cols: 75,
+            desired_wrap_anchor: None,
             frame_buf: Vec::with_capacity(16 * 1024),
         }
     }
@@ -434,7 +438,7 @@ impl Editor {
             "omo Keybinding Reference",
             "",
             "File & Session:",
-            "  Ctrl+S / F2           : Save File",
+            "  Ctrl+S / Ctrl+Shift+S : Save / Save As",
             "  Ctrl+Q                : Quit (Twice if Dirty)",
             "  F1 / Alt+H / Esc      : Open / Close Help Overlay",
             "",
@@ -748,6 +752,9 @@ impl Editor {
 
     /// Adjusts vertical and horizontal viewport offsets so the cursor stays visible.
     pub fn scroll(&mut self, screen_cols: usize, screen_rows: usize) {
+        if screen_cols > 0 {
+            self.last_text_cols = screen_cols;
+        }
         self.rx = self.visual_cx();
 
         if self.cy < self.row_offset {
@@ -790,6 +797,89 @@ impl Editor {
     pub fn move_cursor(&mut self, code: KeyCode, viewport_rows: usize) {
         self.buffer.break_undo_coalesce();
         match code {
+            KeyCode::Up if self.soft_wrap => {
+                let wrap_cols = self.last_text_cols.max(1);
+                let segs = self.row_wrap_segments(self.cy, wrap_cols);
+                let (seg_idx, col_in_seg) = self.cursor_wrap_segment_and_col(wrap_cols);
+                let target_col = match self.desired_wrap_anchor {
+                    Some((anc_cy, anc_cx, saved_col)) if anc_cy == self.cy && anc_cx == self.cx => {
+                        saved_col
+                    }
+                    _ => col_in_seg,
+                };
+                if seg_idx > 0 {
+                    let (prev_start, prev_end) = segs[seg_idx - 1];
+                    let max_rx = prev_end.saturating_sub(1).max(prev_start);
+                    let target_rx = (prev_start + target_col).min(max_rx);
+                    self.cx = self
+                        .buffer
+                        .get_row(self.cy)
+                        .map_or(0, |row| row.rx_to_cx(target_rx));
+                    self.desired_cx = self.visual_cx();
+                    self.desired_wrap_anchor = Some((self.cy, self.cx, target_col));
+                } else if self.cy > 0 {
+                    self.cy -= 1;
+                    let (new_cx, new_rx) = if let Some(row) = self.buffer.get_row(self.cy) {
+                        let prev_segs = row.wrap_segments(wrap_cols);
+                        let &(last_start, last_end) = prev_segs.last().unwrap_or(&(0, 0));
+                        let target_rx = (last_start + target_col).min(last_end);
+                        let cx = row.rx_to_cx(target_rx);
+                        (cx, row.cx_to_rx(cx))
+                    } else {
+                        (0, 0)
+                    };
+                    self.cx = new_cx;
+                    self.desired_cx = new_rx;
+                    self.desired_wrap_anchor = Some((self.cy, self.cx, target_col));
+                }
+            }
+            KeyCode::Down if self.soft_wrap => {
+                let wrap_cols = self.last_text_cols.max(1);
+                let segs = self.row_wrap_segments(self.cy, wrap_cols);
+                let (seg_idx, col_in_seg) = self.cursor_wrap_segment_and_col(wrap_cols);
+                let target_col = match self.desired_wrap_anchor {
+                    Some((anc_cy, anc_cx, saved_col)) if anc_cy == self.cy && anc_cx == self.cx => {
+                        saved_col
+                    }
+                    _ => col_in_seg,
+                };
+                if seg_idx + 1 < segs.len() {
+                    let (next_start, next_end) = segs[seg_idx + 1];
+                    let is_last = seg_idx + 2 == segs.len();
+                    let max_rx = if is_last {
+                        next_end
+                    } else {
+                        next_end.saturating_sub(1).max(next_start)
+                    };
+                    let target_rx = (next_start + target_col).min(max_rx);
+                    self.cx = self
+                        .buffer
+                        .get_row(self.cy)
+                        .map_or(0, |row| row.rx_to_cx(target_rx));
+                    self.desired_cx = self.visual_cx();
+                    self.desired_wrap_anchor = Some((self.cy, self.cx, target_col));
+                } else if self.cy + 1 < self.buffer.len() {
+                    self.cy += 1;
+                    let (new_cx, new_rx) = if let Some(row) = self.buffer.get_row(self.cy) {
+                        let next_segs = row.wrap_segments(wrap_cols);
+                        let &(first_start, first_end) = next_segs.first().unwrap_or(&(0, 0));
+                        let is_last = next_segs.len() <= 1;
+                        let max_rx = if is_last {
+                            first_end
+                        } else {
+                            first_end.saturating_sub(1).max(first_start)
+                        };
+                        let target_rx = (first_start + target_col).min(max_rx);
+                        let cx = row.rx_to_cx(target_rx);
+                        (cx, row.cx_to_rx(cx))
+                    } else {
+                        (0, 0)
+                    };
+                    self.cx = new_cx;
+                    self.desired_cx = new_rx;
+                    self.desired_wrap_anchor = Some((self.cy, self.cx, target_col));
+                }
+            }
             KeyCode::Up if self.cy > 0 => {
                 self.cy -= 1;
                 self.cx = self
@@ -1176,14 +1266,15 @@ impl Editor {
                 true
             }
             Err(err) => {
-                let is_perm_denied = err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-                if is_perm_denied {
+                let io_kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                if io_kind == Some(std::io::ErrorKind::PermissionDenied) {
                     self.prompt = PromptState::ConfirmSudoSave {
                         path: path.to_string(),
                     };
                     self.status_message = None;
+                } else if io_kind == Some(std::io::ErrorKind::NotFound) {
+                    self.status_message =
+                        Some(format!("Save error: {err} (press Ctrl+Shift+S to Save As)"));
                 } else {
                     self.status_message = Some(format!("Save error: {err}"));
                 }
@@ -1199,12 +1290,17 @@ impl Editor {
             let res = self.buffer.save();
             self.handle_save_result(&name, res)
         } else {
-            self.prompt = PromptState::SaveAs {
-                input: String::new(),
-            };
-            self.status_message = None;
+            self.trigger_save_as();
             false
         }
+    }
+
+    /// Opens the inline Save-As prompt, pre-filling any existing buffer file path.
+    pub fn trigger_save_as(&mut self) {
+        self.prompt = PromptState::SaveAs {
+            input: self.buffer.filename.clone().unwrap_or_default(),
+        };
+        self.status_message = None;
     }
 
     /// Handles a quit request, requiring a second consecutive Quit action when dirty.
@@ -1367,8 +1463,25 @@ impl Editor {
         self.desired_cx = self.visual_cx();
     }
 
-    /// Duplicates the current line directly below and moves the cursor to the duplicated line.
+    /// Duplicates the current line (or selected block of lines) directly below and moves the cursor/selection onto the duplicated content.
     pub fn trigger_duplicate_line(&mut self) {
+        if let Some(sel) = self.active_selection() {
+            let (start_row, end_row) = sel.line_range();
+            if let Some((new_start, new_end)) = self
+                .buffer
+                .duplicate_lines(start_row, end_row, self.cx, self.cy)
+            {
+                let end_col = self.buffer.get_row(new_end).map_or(0, |r| r.len);
+                self.cy = new_end;
+                self.cx = end_col;
+                self.selection = Some(Selection::new(
+                    Position::new(new_start, 0),
+                    Position::new(new_end, end_col),
+                ));
+                self.desired_cx = self.visual_cx();
+            }
+            return;
+        }
         self.selection = None;
         if let Some((new_cx, new_cy)) = self.buffer.duplicate_line(self.cx, self.cy) {
             self.cx = new_cx;
@@ -1377,8 +1490,23 @@ impl Editor {
         }
     }
 
-    /// Deletes the current line and clamps the cursor to the remaining buffer rows.
+    /// Deletes the current line (or selected block of lines) and clamps the cursor to the remaining buffer rows.
     pub fn trigger_delete_line(&mut self) {
+        if let Some(sel) = self.active_selection() {
+            let (start_row, end_row) = sel.line_range();
+            self.selection = None;
+            if let Some((_, new_cy)) = self
+                .buffer
+                .delete_lines(start_row, end_row, self.cx, self.cy)
+            {
+                self.cy = new_cy;
+                self.cx = self
+                    .buffer
+                    .get_row(self.cy)
+                    .map_or(0, |row| row.rx_to_cx(self.desired_cx));
+            }
+            return;
+        }
         self.selection = None;
         if let Some((_, new_cy)) = self.buffer.delete_line(self.cx, self.cy) {
             self.cy = new_cy;
@@ -1497,6 +1625,10 @@ impl Editor {
 
     fn snap_viewport_to_cursor(&mut self, viewport_rows: usize) {
         self.viewport_scrolled_by_mouse = false;
+        if self.soft_wrap {
+            self.scroll(self.last_text_cols.max(1), viewport_rows);
+            return;
+        }
         if self.cy < self.row_offset {
             self.row_offset = self.cy;
         }
@@ -1589,6 +1721,10 @@ impl Editor {
 
     /// Processes a mouse event (`Down`, `Drag`, `ScrollUp`, `ScrollDown`) against the editor state.
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent, cols: u16, rows: u16) {
+        let (text_cols, _) = self.text_viewport(cols, rows);
+        if text_cols > 0 {
+            self.last_text_cols = text_cols;
+        }
         if self.show_help {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.show_help = false;
@@ -1904,6 +2040,10 @@ impl Editor {
                 false
             }
             Action::Save => self.trigger_save(),
+            Action::SaveAs => {
+                self.trigger_save_as();
+                false
+            }
             Action::Undo => {
                 self.trigger_undo();
                 true
@@ -2039,6 +2179,13 @@ impl Editor {
                 .actions_for_key(key)
                 .is_some_and(|acts| acts.contains(&Action::Quit))
             {
+                if let PromptState::Search {
+                    saved_cx, saved_cy, ..
+                } = self.prompt
+                {
+                    self.cx = saved_cx;
+                    self.cy = saved_cy;
+                }
                 self.prompt = PromptState::None;
                 self.desired_cx = self.visual_cx();
                 self.status_message = None;
@@ -2074,6 +2221,26 @@ impl Editor {
                             let res = self.buffer.save_as(&trimmed);
                             self.handle_save_result(&trimmed, res);
                         }
+                    }
+                    KeyCode::Delete => {
+                        input.clear();
+                        self.prompt = PromptState::SaveAs { input };
+                    }
+                    KeyCode::Backspace
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        input.clear();
+                        self.prompt = PromptState::SaveAs { input };
+                    }
+                    KeyCode::Char('u' | 'U' | 'w' | 'W')
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        input.clear();
+                        self.prompt = PromptState::SaveAs { input };
                     }
                     KeyCode::Backspace => {
                         input.pop();
@@ -2332,6 +2499,26 @@ impl Editor {
                         } else {
                             self.status_message = Some("Invalid line number.".to_string());
                         }
+                    }
+                    KeyCode::Delete => {
+                        input.clear();
+                        self.prompt = PromptState::GotoLine { input };
+                    }
+                    KeyCode::Backspace
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        input.clear();
+                        self.prompt = PromptState::GotoLine { input };
+                    }
+                    KeyCode::Char('u' | 'U' | 'w' | 'W')
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        input.clear();
+                        self.prompt = PromptState::GotoLine { input };
                     }
                     KeyCode::Backspace => {
                         input.pop();
@@ -2915,7 +3102,10 @@ impl Editor {
         match ev {
             Event::Key(key) => {
                 let (cols, rows) = Terminal::size().unwrap_or((80, 24));
-                let (_, text_rows) = self.text_viewport(cols, rows);
+                let (text_cols, text_rows) = self.text_viewport(cols, rows);
+                if text_cols > 0 {
+                    self.last_text_cols = text_cols;
+                }
                 self.handle_key_event(key, text_rows);
                 true
             }
@@ -3975,5 +4165,120 @@ mod tests {
         assert!(!editor.is_cursor_visible_in_viewport(12, 3));
         // With a taller viewport, row 2 is visible
         assert!(editor.is_cursor_visible_in_viewport(12, 8));
+    }
+
+    #[test]
+    fn soft_wrap_up_and_down_step_through_visual_segments_and_preserve_column() {
+        // At wrap_cols = 8:
+        // row 0: "hello world again" -> segments (0, 6) "hello ", (6, 12) "world ", (12, 17) "again"
+        // row 1: "hi" -> segment (0, 2) "hi"
+        // row 2: "alpha beta" -> segments (0, 6) "alpha ", (6, 10) "beta"
+        let mut editor = Editor::new(Buffer::from_lines(&[
+            "hello world again",
+            "hi",
+            "alpha beta",
+        ]));
+        editor.soft_wrap = true;
+        editor.last_text_cols = 8;
+        editor.cx = 3; // 'l' in "hello " (col 3 in segment 0)
+        editor.cy = 0;
+
+        // Down steps to segment 1 ("world ") at col 3 -> cx = 6 + 3 = 9
+        editor.move_cursor(KeyCode::Down, 10);
+        assert_eq!((editor.cy, editor.cx), (0, 9));
+
+        // Down steps to segment 2 ("again") at col 3 -> cx = 12 + 3 = 15
+        editor.move_cursor(KeyCode::Down, 10);
+        assert_eq!((editor.cy, editor.cx), (0, 15));
+
+        // Down crosses to row 1 ("hi"), clamping to len 2 while remembering desired col 3
+        editor.move_cursor(KeyCode::Down, 10);
+        assert_eq!((editor.cy, editor.cx), (1, 2));
+
+        // Down crosses to row 2 segment 0 ("alpha ") and restores col 3 -> cx = 3
+        editor.move_cursor(KeyCode::Down, 10);
+        assert_eq!((editor.cy, editor.cx), (2, 3));
+
+        // Up returns through row 1 ("hi" clamped at 2) back to row 0 segment 2 at col 3 (cx = 15)
+        editor.move_cursor(KeyCode::Up, 10);
+        assert_eq!((editor.cy, editor.cx), (1, 2));
+        editor.move_cursor(KeyCode::Up, 10);
+        assert_eq!((editor.cy, editor.cx), (0, 15));
+        editor.move_cursor(KeyCode::Up, 10);
+        assert_eq!((editor.cy, editor.cx), (0, 9));
+    }
+
+    #[test]
+    fn duplicate_and_delete_line_operate_on_multiline_selection_blocks() {
+        let mut editor = Editor::new(Buffer::from_lines(&["one", "two", "three", "four"]));
+        // Select lines 1..=2 ("two", "three")
+        editor.cy = 1;
+        editor.cx = 0;
+        editor.move_cursor_with_selection(KeyCode::Down, 24, true);
+        editor.move_cursor_with_selection(KeyCode::End, 24, true);
+
+        // Ctrl+D duplicates the selected 2-line block right below it
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 24);
+        assert_eq!(
+            editor.buffer.contents(),
+            "one\ntwo\nthree\ntwo\nthree\nfour"
+        );
+        assert_eq!(
+            editor.active_selection().map(|s| s.line_range()),
+            Some((3, 4))
+        );
+
+        // Ctrl+Shift+D deletes the currently selected 2-line duplicated block
+        editor.handle_key_event(
+            KeyEvent::new(
+                KeyCode::Char('d'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            24,
+        );
+        assert_eq!(editor.buffer.contents(), "one\ntwo\nthree\nfour");
+        assert!(editor.active_selection().is_none());
+    }
+
+    #[test]
+    fn save_as_action_prefills_filename_and_ctrl_q_cancels_search_cursor() {
+        let mut buf = Buffer::from_lines(&["start line", "target match"]);
+        buf.filename = Some("draft.txt".to_string());
+        let mut editor = Editor::new(buf);
+
+        // Ctrl+Shift+S opens SaveAs pre-filled with "draft.txt", and Ctrl+U clears the input
+        editor.handle_key_event(
+            KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            24,
+        );
+        assert_eq!(
+            editor.prompt,
+            PromptState::SaveAs {
+                input: "draft.txt".to_string()
+            }
+        );
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 24);
+        assert_eq!(
+            editor.prompt,
+            PromptState::SaveAs {
+                input: String::new()
+            }
+        );
+        editor.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 24);
+
+        // Search jumps cursor to (7, 1) on "match", and Ctrl+Q cancels search & restores (0, 0)
+        assert_eq!((editor.cx, editor.cy), (0, 0));
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL), 24);
+        for ch in "match".chars() {
+            editor.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 24);
+        }
+        assert_eq!((editor.cx, editor.cy), (7, 1));
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL), 24);
+        assert_eq!(editor.prompt, PromptState::None);
+        assert_eq!((editor.cx, editor.cy), (0, 0));
+        assert!(!editor.should_quit);
     }
 }

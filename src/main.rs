@@ -232,7 +232,10 @@ fn main() -> Result<()> {
     let (config, config_warning) = Config::load_with_warning();
 
     let buffer = if let Some(path) = &filename {
-        Buffer::open(path)?
+        if Path::new(path).is_dir() {
+            bail!("Cannot open '{path}': path is a directory");
+        }
+        Buffer::open(path).with_context(|| format!("Failed to open '{path}'"))?
     } else {
         Buffer::new()
     };
