@@ -21,7 +21,7 @@ show_welcome = true
 show_tab_line = true
 
 [filetypes]
-# Per-filetype tab_width, expand_tabs (true = spaces, false = literal '\t'), and auto_pairs
+# Per-filetype tab_width, expand_tabs (true = spaces, false = literal '\t'), auto_pairs, and soft_wrap
 bash        = { tab_width = 4, expand_tabs = true }
 c           = { tab_width = 4, expand_tabs = true }
 cc          = { tab_width = 4, expand_tabs = true }
@@ -69,6 +69,8 @@ zsh         = { tab_width = 4, expand_tabs = true }
 "ctrl+s"           = "save"
 "alt+s"            = "save"
 "f2"               = "save"
+"ctrl+shift+s"     = "save_as"
+"alt+shift+s"      = "save_as"
 "ctrl+z"           = "undo"
 "alt+z"            = "undo"
 "ctrl+y"           = "redo"
@@ -130,6 +132,7 @@ zsh         = { tab_width = 4, expand_tabs = true }
 # gutter_bg    = [8, 9, 9]
 # gutter_fg    = [75, 80, 89]
 # selection_bg = [33, 66, 131]
+# selection_fg = [223, 225, 229]
 "#;
 
 fn default_tab_width() -> usize {
@@ -434,6 +437,7 @@ impl ThemeConfig {
 pub enum Action {
     Quit,
     Save,
+    SaveAs,
     Undo,
     Redo,
     Find,
@@ -553,6 +557,8 @@ pub fn default_keys() -> HashMap<String, Vec<Action>> {
     bind("ctrl+s", Action::Save);
     bind("alt+s", Action::Save);
     bind("f2", Action::Save);
+    bind("ctrl+shift+s", Action::SaveAs);
+    bind("alt+shift+s", Action::SaveAs);
     bind("ctrl+z", Action::Undo);
     bind("alt+z", Action::Undo);
     bind("ctrl+y", Action::Redo);

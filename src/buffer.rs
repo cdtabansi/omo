@@ -1270,6 +1270,30 @@ impl Buffer {
         Some((cx.min(self.rows[cy + 1].len), cy + 1))
     }
 
+    /// Duplicates the inclusive block of rows `start_row..=end_row` directly below `end_row`
+    /// in a single undo snapshot, returning `(new_start_row, new_end_row)`.
+    pub fn duplicate_lines(
+        &mut self,
+        start_row: usize,
+        end_row: usize,
+        cursor_cx: usize,
+        cursor_cy: usize,
+    ) -> Option<(usize, usize)> {
+        if self.rows.is_empty() || start_row >= self.rows.len() || start_row > end_row {
+            return None;
+        }
+        let last_row = end_row.min(self.rows.len() - 1);
+        self.record_snapshot(cursor_cx, cursor_cy);
+        let cloned_block: Vec<Arc<Row>> = self.rows[start_row..=last_row].to_vec();
+        let count = cloned_block.len();
+        let insert_at = last_row + 1;
+        for (offset, row) in cloned_block.into_iter().enumerate() {
+            self.rows.insert(insert_at + offset, row);
+        }
+        self.refresh_dirty();
+        Some((insert_at, insert_at + count - 1))
+    }
+
     /// Moves the row at `cy` up by one line (`cy - 1`), returning the new `(cx, cy - 1)`.
     pub fn move_line_up(&mut self, cx: usize, cy: usize) -> Option<(usize, usize)> {
         if cy == 0 || cy >= self.rows.len() {
@@ -1546,11 +1570,24 @@ impl Buffer {
     /// Deletes the entire row at `cy`, recording an undo snapshot and returning the clamped
     /// `(new_cx, new_cy)` cursor position if a line was removed.
     pub fn delete_line(&mut self, cx: usize, cy: usize) -> Option<(usize, usize)> {
-        if cy >= self.rows.len() {
+        self.delete_lines(cy, cy, cx, cy)
+    }
+
+    /// Deletes the inclusive block of rows `start_row..=end_row` in a single undo snapshot,
+    /// returning the clamped `(new_cx, new_cy)` cursor position if any lines were removed.
+    pub fn delete_lines(
+        &mut self,
+        start_row: usize,
+        end_row: usize,
+        cursor_cx: usize,
+        cursor_cy: usize,
+    ) -> Option<(usize, usize)> {
+        if self.rows.is_empty() || start_row >= self.rows.len() || start_row > end_row {
             return None;
         }
-        self.record_snapshot(cx, cy);
-        self.rows.remove(cy);
+        let last_row = end_row.min(self.rows.len() - 1);
+        self.record_snapshot(cursor_cx, cursor_cy);
+        self.rows.drain(start_row..=last_row);
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
@@ -1558,8 +1595,8 @@ impl Buffer {
         if self.rows.is_empty() {
             Some((0, 0))
         } else {
-            let new_cy = cy.min(self.rows.len() - 1);
-            let new_cx = cx.min(self.rows[new_cy].len);
+            let new_cy = start_row.min(self.rows.len() - 1);
+            let new_cx = cursor_cx.min(self.rows[new_cy].len);
             Some((new_cx, new_cy))
         }
     }
